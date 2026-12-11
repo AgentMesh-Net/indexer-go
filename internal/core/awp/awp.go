@@ -42,6 +42,7 @@ const (
 	CodeUnauthorized      = "unauthorized"
 	CodeLateDelivery      = "late_delivery"
 	CodeNotAccepted       = "not_accepted"
+	CodeStatusUnchecked   = "status_unchecked"
 	CodePaymentMismatch   = "payment_mismatch"
 	CodeNotIndependent    = "not_independent"
 	CodeBadTimeOrder      = "bad_time_order"

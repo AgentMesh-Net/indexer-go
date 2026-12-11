@@ -254,7 +254,7 @@ func vVerification(env Obj) {
 
 func vReceipt(env Obj) {
 	p := fields(env["payload"], "receipt", []string{"network_hash", "contract_hash", "delivery_hash",
-		"verification_hash", "buyer_principal_id", "provider_principal_id", "payment", "issued_at"})
+		"verification_hash", "buyer_principal_id", "provider_principal_id", "payment", "bindings_checked", "issued_at"})
 	for _, k := range []string{"network_hash", "contract_hash", "delivery_hash", "verification_hash"} {
 		hashRef(p[k], k)
 	}
@@ -265,6 +265,14 @@ func vReceipt(env Obj) {
 	asset(pay["asset"], "payment.asset")
 	amount(pay["amount_base_units"], "payment.amount_base_units")
 	str(pay["tx_ref"], "payment.tx_ref", 1, 200)
+	seen := map[string]bool{}
+	for i, h := range list(p["bindings_checked"], "bindings_checked", 0, 64) {
+		ref := hashRef(h, "bindings_checked["+itoa(i)+"]")
+		if seen[ref] {
+			fail(CodeBadObject, "bindings_checked must list distinct binding hashes")
+		}
+		seen[ref] = true
+	}
 	ts(p["issued_at"], "issued_at")
 	if !rootSigned(env) {
 		fail(CodeBadObject, "a receipt is signed by a gateway key, not a deployment")

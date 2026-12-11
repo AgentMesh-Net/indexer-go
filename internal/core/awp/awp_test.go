@@ -245,3 +245,34 @@ func mustJSON(v any) []byte {
 	}
 	return b
 }
+
+func TestTwoBindingsWithTheSameVersionAreRejected(t *testing.T) {
+	doc, envs := validChain(t)
+	var provider ed25519.PrivateKey
+	for _, k := range doc.RawKeys {
+		if k.Name == "provider" {
+			seed, _ := hex.DecodeString(k.SeedHex)
+			provider = ed25519.NewKeyFromSeed(seed)
+		}
+	}
+	var dup Obj
+	for i, o := range doc.Objects {
+		if o.Name == "binding_provider_subagent" {
+			dup, _ = ParseObject(mustJSON(envs[i]))
+		}
+	}
+	if dup == nil || provider == nil {
+		t.Fatal("vector objects missing")
+	}
+	dup["object_id"] = "bind-dup"
+	dup["payload"].(Obj)["expires_at"] = "2028-01-01T00:00:00Z"
+	if err := Sign(provider, dup); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := NewBundle(append(append([]Obj{}, envs...), dup))
+	_, err := b.VerifyReceipt(doc.Cases[0].ReceiptHash, checker(doc.Cases[0].ConfirmedTxRefs))
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeBadObject {
+		t.Fatalf("got %v", err)
+	}
+}
