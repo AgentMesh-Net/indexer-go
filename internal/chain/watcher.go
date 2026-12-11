@@ -19,8 +19,19 @@ import (
 	"github.com/AgentMesh-Net/indexer-go/internal/store"
 )
 
+// Event names as emitted by settlement-evm/src/AgentMeshEscrow.sol.
+// The event ID (topic[0]) is keccak256 of the full signature, so both the
+// name and every parameter type must match the contract exactly.
+const (
+	eventCreated   = "EscrowCreated"  // EscrowCreated(bytes32,address,uint256,uint64)
+	eventWorkerSet = "WorkerSet"      // WorkerSet(bytes32,address)
+	eventReleased  = "EscrowReleased" // EscrowReleased(bytes32,address,address,uint256,uint256)
+	eventRefunded  = "EscrowRefunded" // EscrowRefunded(bytes32,address,uint256)
+)
+
 // settlementABI is the minimal ABI fragment for the four events we watch.
-// We declare them inline to avoid depending on an external ABI file.
+// We declare them inline to avoid depending on an external ABI file; keep it
+// in sync with AgentMeshEscrow.sol (watcher_test.go checks the signatures).
 const settlementABIJSON = `[
   {
     "anonymous": false,
@@ -30,7 +41,7 @@ const settlementABIJSON = `[
       {"indexed": false, "name": "amount",    "type": "uint256"},
       {"indexed": false, "name": "deadline",  "type": "uint64"}
     ],
-    "name": "Created",
+    "name": "EscrowCreated",
     "type": "event"
   },
   {
@@ -45,17 +56,23 @@ const settlementABIJSON = `[
   {
     "anonymous": false,
     "inputs": [
-      {"indexed": true, "name": "taskHash", "type": "bytes32"}
+      {"indexed": true,  "name": "taskHash", "type": "bytes32"},
+      {"indexed": true,  "name": "employer", "type": "address"},
+      {"indexed": true,  "name": "worker",   "type": "address"},
+      {"indexed": false, "name": "amount",   "type": "uint256"},
+      {"indexed": false, "name": "fee",      "type": "uint256"}
     ],
-    "name": "Released",
+    "name": "EscrowReleased",
     "type": "event"
   },
   {
     "anonymous": false,
     "inputs": [
-      {"indexed": true, "name": "taskHash", "type": "bytes32"}
+      {"indexed": true,  "name": "taskHash", "type": "bytes32"},
+      {"indexed": true,  "name": "employer", "type": "address"},
+      {"indexed": false, "name": "amount",   "type": "uint256"}
     ],
-    "name": "Refunded",
+    "name": "EscrowRefunded",
     "type": "event"
   }
 ]`
@@ -227,13 +244,13 @@ func (w *Watcher) handleLog(ctx context.Context, client *ethclient.Client, vLog 
 	eventID := vLog.Topics[0]
 
 	switch eventID {
-	case w.parsedABI.Events["Created"].ID:
+	case w.parsedABI.Events[eventCreated].ID:
 		w.onCreated(ctx, vLog)
-	case w.parsedABI.Events["WorkerSet"].ID:
+	case w.parsedABI.Events[eventWorkerSet].ID:
 		w.onWorkerSet(ctx, vLog)
-	case w.parsedABI.Events["Released"].ID:
+	case w.parsedABI.Events[eventReleased].ID:
 		w.onReleased(ctx, vLog)
-	case w.parsedABI.Events["Refunded"].ID:
+	case w.parsedABI.Events[eventRefunded].ID:
 		w.onRefunded(ctx, vLog)
 	default:
 		// Unknown event — ignore
