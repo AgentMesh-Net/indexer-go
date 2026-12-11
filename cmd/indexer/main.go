@@ -12,6 +12,7 @@ import (
 	"github.com/AgentMesh-Net/indexer-go/internal/api"
 	"github.com/AgentMesh-Net/indexer-go/internal/chain"
 	"github.com/AgentMesh-Net/indexer-go/internal/config"
+	"github.com/AgentMesh-Net/indexer-go/internal/registry"
 	"github.com/AgentMesh-Net/indexer-go/internal/store"
 	"github.com/AgentMesh-Net/indexer-go/migrations"
 )
@@ -58,6 +59,34 @@ func main() {
 		go w.Run(ctx)
 		log.Printf("chain watcher started for chain=%d contract=%s", chainCfg.ChainID, chainCfg.SettlementContract)
 	}
+
+	// Phase 7: Auto-register to registry (if enabled)
+	if cfg.RegistryEnabled {
+		if cfg.RegistryToken == "" {
+			log.Println("WARNING: AMN_REGISTRY_ENABLED=true but AMN_REGISTRY_TOKEN is not set — skipping registration")
+		} else {
+			regClient := registry.NewClient(cfg.RegistryURL, cfg.RegistryToken)
+			
+			// Retry registration with exponential backoff
+			maxRetries := 3
+			for attempt := 0; attempt < maxRetries; attempt++ {
+				resp, err := regClient.Register(cfg)
+				if err != nil {
+					log.Printf("registry registration attempt %d/%d failed: %v", attempt+1, maxRetries, err)
+					if attempt < maxRetries-1 {
+						time.Sleep(time.Duration(1<<attempt) * 2 * time.Second) // 2s, 4s, 8s
+					}
+					continue
+				}
+				log.Printf("✅ registered to registry: id=%s url=%s status=%s", resp.ID, resp.URL, resp.Status)
+				
+				// TODO: Start periodic health reporting goroutine here
+				// go startHealthReporter(regClient, resp.ID, cfg)
+				break
+			}
+		}
+	}
+
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

@@ -1,0 +1,118 @@
+# Indexer Node Configuration
+# Copy this to config.yaml and customize for your deployment
+
+node:
+  # Public URL where this indexer is accessible
+  # REQUIRED for registry auto-registration
+  url: "https://indexer-a.example.com"
+  
+  # Human-readable name for this node
+  name: "my-sepolia-indexer"
+  
+  # Geographic region (optional, for client routing hints)
+  # Examples: "us-east-1", "eu-west-1", "ap-southeast-1"
+  region: ""
+  
+  # Owner contact info (optional, for registry display)
+  owner: ""
+
+# Service fee configuration (basis points: 100 bps = 1%)
+fee:
+  # Default fee for all operations
+  bps: 20
+  
+  # Optional: fee range for future tiered pricing
+  # min_bps: 10
+  # max_bps: 50
+
+# Blockchain support
+# Each indexer node declares which chains it monitors
+chains:
+  - chain_id: 11155111  # Sepolia
+    # Settlement contract address (AgentMeshEscrow)
+    settlement_contract: "0xYourEscrowContractAddress"
+    
+    # Primary RPC endpoint for event watching
+    rpc_url: "${AMN_SEPOLIA_RPC_URL}"
+    
+    # Backup RPC endpoints (optional, for failover)
+    rpc_hints:
+      - "https://sepolia.infura.io/v3/YOUR_PROJECT_ID"
+      - "https://rpc.sepolia.org"
+    
+    # Minimum confirmations before indexing (optional)
+    min_confirmations: 3
+
+  # Example: Add more chains as needed
+  # - chain_id: 1  # Ethereum Mainnet
+  #   settlement_contract: "0x..."
+  #   rpc_url: "${AMN_MAINNET_RPC_URL}"
+  #   min_confirmations: 12
+
+# Registry auto-registration
+registry:
+  # Enable automatic registration to registry on startup
+  enabled: true
+  
+  # Registry URL (official or self-hosted)
+  # Official: https://registry.ainerwise.com
+  url: "https://registry.ainerwise.com"
+  
+  # Admin token for registration (set via environment variable)
+  # Obtain from registry operator
+  token: "${AMN_REGISTRY_TOKEN}"
+  
+  # Health check report interval (seconds)
+  # Registry will query this node periodically
+  health_interval: 60
+  
+  # Retry settings for failed registration
+  retry_attempts: 3
+  retry_delay_sec: 5
+
+# Database connection
+database:
+  # PostgreSQL connection string
+  # Format: postgres://user:password@host:port/dbname?sslmode=...
+  dsn: "${AMN_DB_DSN}"
+  
+  # Connection pool settings (optional)
+  # max_open_conns: 25
+  # max_idle_conns: 5
+  # conn_max_lifetime_min: 5
+
+# HTTP server
+http:
+  # Listen address
+  addr: ":8080"
+  
+  # Maximum request body size (bytes)
+  # Default: 2MB
+  max_body_bytes: 2097152
+  
+  # Request timeout (seconds)
+  # read_timeout: 30
+  # write_timeout: 30
+
+# Onchain event watcher
+watcher:
+  # Enable automatic blockchain event synchronization
+  enabled: true
+  
+  # Polling interval for new blocks (seconds)
+  # Adjust based on chain block time
+  poll_interval_sec: 12
+  
+  # Catch-up mode: how many blocks to scan on startup
+  # catchup_blocks: 1000
+  
+  # Reorg protection: wait N confirmations before finalizing
+  # confirmation_blocks: 3
+
+# Logging
+logging:
+  # Log level: DEBUG, INFO, WARN, ERROR
+  level: "INFO"
+  
+  # Log format: json, text
+  # format: "json"

@@ -37,6 +37,11 @@ type Config struct {
 	// RPC URLs per chain for onchain event watching (JSON map: chain_id -> rpc_url)
 	// e.g. INDEXER_RPC_URLS='{"11155111":"wss://sepolia.infura.io/ws/v3/..."}'
 	RPCURLs map[int]string
+
+	// Registry auto-registration (Phase 7: distributed nodes)
+	RegistryEnabled bool
+	RegistryURL     string
+	RegistryToken   string
 }
 
 // Load reads configuration from environment variables with defaults.
@@ -59,6 +64,11 @@ func Load() Config {
 		SupportedChains: parseChains(envOr("SUPPORTED_CHAINS_JSON",
 			`[{"chain_id":11155111,"settlement_contract":"0xf2223eA479736FA2c70fa0BB1430346D937C7C3C","min_confirmations":2}]`)),
 		RPCURLs: parseRPCURLs(envOr("INDEXER_RPC_URLS", "{}")),
+
+		// Registry auto-registration
+		RegistryEnabled: envOr("AMN_REGISTRY_ENABLED", "false") == "true",
+		RegistryURL:     envOr("AMN_REGISTRY_URL", "https://registry.ainerwise.com"),
+		RegistryToken:   os.Getenv("AMN_REGISTRY_TOKEN"),
 	}
 	return c
 }
