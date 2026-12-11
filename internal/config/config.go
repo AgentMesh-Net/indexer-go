@@ -38,6 +38,15 @@ type Config struct {
 	// e.g. INDEXER_RPC_URLS='{"11155111":"wss://sepolia.infura.io/ws/v3/..."}'
 	RPCURLs map[int]string
 
+	// AWP 2.0-draft micro-network gateway (/v2). Disabled when AWPNetworkID is empty.
+	AWPNetworkID        string
+	AWPOperatorSeedHex  string // 32-byte hex seed of the operator principal's root key
+	AWPGatewaySeedHex   string // 32-byte hex seed of the gateway key that signs receipts
+	AWPMaxFeeBps        int
+	AWPAssetsJSON       string // [{"chain_id":"31337","asset":"0x…","symbol":"mUSD"}]
+	AWPRPCURLs          map[int]string
+	AWPMinConfirmations int
+
 	// Registry auto-registration (Phase 7: distributed nodes)
 	RegistryEnabled bool
 	RegistryURL     string
@@ -64,6 +73,14 @@ func Load() Config {
 		SupportedChains: parseChains(envOr("SUPPORTED_CHAINS_JSON",
 			`[{"chain_id":11155111,"settlement_contract":"0xf2223eA479736FA2c70fa0BB1430346D937C7C3C","min_confirmations":2}]`)),
 		RPCURLs: parseRPCURLs(envOr("INDEXER_RPC_URLS", "{}")),
+
+		AWPNetworkID:        os.Getenv("AMN_AWP_NETWORK_ID"),
+		AWPOperatorSeedHex:  os.Getenv("AMN_AWP_OPERATOR_SEED"),
+		AWPGatewaySeedHex:   os.Getenv("AMN_AWP_GATEWAY_SEED"),
+		AWPMaxFeeBps:        envInt("AMN_AWP_MAX_FEE_BPS", 100),
+		AWPAssetsJSON:       envOr("AMN_AWP_ASSETS_JSON", "[]"),
+		AWPRPCURLs:          parseRPCURLs(envOr("AMN_AWP_RPC_URLS", envOr("INDEXER_RPC_URLS", "{}"))),
+		AWPMinConfirmations: envInt("AMN_AWP_MIN_CONFIRMATIONS", 1),
 
 		// Registry auto-registration
 		RegistryEnabled: envOr("AMN_REGISTRY_ENABLED", "false") == "true",

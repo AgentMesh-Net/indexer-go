@@ -97,6 +97,22 @@ The indexer verifies signatures and enforces accept validation rules only.
 | `AMN_HTTP_ADDR` | `:8080` | HTTP listen address |
 | `AMN_MAX_BODY_BYTES` | `2097152` (2MB) | Max request body size |
 
+## AWP 2.0-draft gateway (/v2)
+
+Setting `AMN_AWP_NETWORK_ID` turns the indexer into a micro-network gateway for the Accountable Work Protocol (`spec/awp`, section 9.1). It stores signed objects in Postgres (`migrations/004_awp.sql`), reserves buyer-agent budgets, checks escrow releases on chain, and issues work receipts.
+
+| Variable | Meaning |
+|---|---|
+| `AMN_AWP_NETWORK_ID` | network id, e.g. `net:acme`; `/v2` is off when empty |
+| `AMN_AWP_OPERATOR_SEED` | 32-byte hex seed of the operator principal (signs the network descriptor) |
+| `AMN_AWP_GATEWAY_SEED` | 32-byte hex seed of the gateway key (signs receipts) |
+| `AMN_AWP_MAX_FEE_BPS` | fee cap in the network descriptor (default 100) |
+| `AMN_AWP_ASSETS_JSON` | settlement assets, `[{"chain_id":"31337","asset":"0x…","symbol":"mUSD"}]` |
+| `AMN_AWP_RPC_URLS` | `{"<chain_id>":"<rpc url>"}` for the payment check (defaults to `INDEXER_RPC_URLS`) |
+| `AMN_AWP_MIN_CONFIRMATIONS` | confirmations a release needs (default 1) |
+
+Endpoints: `GET /v2/network`, `POST /v2/objects`, `GET /v2/objects`, `GET /v2/objects/{hash}`, `POST /v2/receipts`, `GET /v2/receipts/{hash}/bundle`, `POST /v2/receipts/verify`. The seeds are keys: keep them in a secret store, not in files you commit. `client-python/examples/awp_e2e/run.sh` runs the gateway end to end against a local chain.
+
 ## Development
 
 ```bash
