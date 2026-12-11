@@ -1,6 +1,12 @@
 package awp
 
-import "strconv"
+import (
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var reTxRef = regexp.MustCompile(`^[1-9][0-9]{0,19}:0x[0-9a-f]{64}$`)
 
 // Per-object payload rules, spec section 5.
 
@@ -178,7 +184,7 @@ func vContract(env Obj) {
 	if hashRef(p["terms_hash"], "terms_hash") != termsHash(terms) {
 		fail(CodeBadObject, "terms_hash does not match terms")
 	}
-	pay := fields(p["payment"], "payment", []string{"chain_id", "asset", "amount_base_units", "fee_bps", "fee_recipient"})
+	pay := fields(p["payment"], "payment", []string{"chain_id", "asset", "amount_base_units", "fee_bps", "fee_recipient", "escrow", "payee"})
 	chainID(pay["chain_id"], "payment.chain_id")
 	asset(pay["asset"], "payment.asset")
 	if amount(pay["amount_base_units"], "payment.amount_base_units").Sign() == 0 {
@@ -186,6 +192,8 @@ func vContract(env Obj) {
 	}
 	integer(pay["fee_bps"], "payment.fee_bps", 0, maxFeeBps)
 	principal(pay["fee_recipient"], "payment.fee_recipient")
+	asset(pay["escrow"], "payment.escrow")
+	asset(pay["payee"], "payment.payee")
 	d := fields(p["deadlines"], "deadlines", []string{"delivery_due_at", "review_due_at"})
 	if !ts(d["delivery_due_at"], "delivery_due_at").Before(ts(d["review_due_at"], "review_due_at")) {
 		fail(CodeBadObject, "delivery_due_at must be before review_due_at")
@@ -264,7 +272,9 @@ func vReceipt(env Obj) {
 	chainID(pay["chain_id"], "payment.chain_id")
 	asset(pay["asset"], "payment.asset")
 	amount(pay["amount_base_units"], "payment.amount_base_units")
-	str(pay["tx_ref"], "payment.tx_ref", 1, 200)
+	if ref := str(pay["tx_ref"], "payment.tx_ref", 1, 200); !reTxRef.MatchString(ref) || ref[:strings.IndexByte(ref, ':')] != pay["chain_id"] {
+		fail(CodeBadObject, "payment.tx_ref must be <chain_id>:0x<64 lowercase hex>")
+	}
 	seen := map[string]bool{}
 	for i, h := range list(p["bindings_checked"], "bindings_checked", 0, 64) {
 		ref := hashRef(h, "bindings_checked["+itoa(i)+"]")

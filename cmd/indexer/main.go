@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/AgentMesh-Net/indexer-go/internal/api"
 	"github.com/AgentMesh-Net/indexer-go/internal/chain"
 	"github.com/AgentMesh-Net/indexer-go/internal/config"
@@ -29,7 +31,7 @@ func main() {
 	}
 	defer pool.Close()
 
-	for _, migFile := range []string{"001_init.sql", "002_tasks.sql", "003_onchain_sync.sql"} {
+	for _, migFile := range []string{"001_init.sql", "002_tasks.sql", "003_onchain_sync.sql", "004_awp.sql"} {
 		migrationSQL, err := migrations.FS.ReadFile(migFile)
 		if err != nil {
 			log.Fatalf("read migration file %s: %v", migFile, err)
@@ -43,6 +45,17 @@ func main() {
 	repo := store.NewPostgresRepo(pool)
 	taskRepo := store.NewPostgresTaskRepo(pool)
 	router := api.NewRouter(repo, taskRepo, cfg)
+
+	// AWP 2.0-draft micro-network gateway
+	if cfg.AWPNetworkID != "" {
+		gw, awpRepo, err := startAWPGateway(ctx, cfg, pool)
+		if err != nil {
+			log.Fatalf("awp gateway: %v", err)
+		}
+		api.MountAWP(router.(chi.Router), gw, awpRepo, cfg.MaxBodyBytes)
+		_, nh := gw.Network()
+		log.Printf("awp gateway serving %s (network %s)", cfg.AWPNetworkID, nh)
+	}
 
 	// B4: Start one watcher goroutine per configured chain
 	for _, chainCfg := range cfg.SupportedChains {
@@ -66,7 +79,7 @@ func main() {
 			log.Println("WARNING: AMN_REGISTRY_ENABLED=true but AMN_REGISTRY_TOKEN is not set — skipping registration")
 		} else {
 			regClient := registry.NewClient(cfg.RegistryURL, cfg.RegistryToken)
-			
+
 			// Retry registration with exponential backoff
 			maxRetries := 3
 			for attempt := 0; attempt < maxRetries; attempt++ {
@@ -79,14 +92,13 @@ func main() {
 					continue
 				}
 				log.Printf("✅ registered to registry: id=%s url=%s status=%s", resp.ID, resp.URL, resp.Status)
-				
+
 				// TODO: Start periodic health reporting goroutine here
 				// go startHealthReporter(regClient, resp.ID, cfg)
 				break
 			}
 		}
 	}
-
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
