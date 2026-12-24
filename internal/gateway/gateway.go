@@ -1,6 +1,7 @@
 // Package gateway runs one AWP 2.0-draft micro-network gateway (spec/awp, section 9.1):
-// it admits signed objects, keeps the budget ledger, and issues work receipts only
-// after checking every receipt rule, including payment on chain.
+// it admits signed objects, keeps the budget ledger, issues work receipts only
+// after checking every receipt rule, including payment on chain, and records all
+// of it in a hash-chained audit log (section 9.2).
 package gateway
 
 import (
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"sort"
 	"strings"
@@ -23,16 +25,31 @@ const MaxClockSkew = 300 * time.Second
 
 // Store is the persistence the gateway needs; store.AWPRepo implements it.
 type Store interface {
-	Insert(ctx context.Context, rec store.AWPRecord, res *store.Reservation) (bool, error)
+	// Apply makes one state change and appends its audit events atomically.
+	Apply(ctx context.Context, ch store.Change) (store.Applied, error)
 	Get(ctx context.Context, hash string) (string, error)
 	List(ctx context.Context, f store.AWPFilter) ([]string, error)
-	CommitReservations(ctx context.Context, actionID string) error
+	Events(ctx context.Context, f store.EventFilter) ([]awp.AuditEvent, error)
+	AuditHead(ctx context.Context) (int64, string, error)
 }
 
-// PaymentSource builds a payment checker per request; chain.PaymentVerifier implements it.
+// PaymentSource reads the settlement chain; chain.PaymentVerifier implements it.
 type PaymentSource interface {
+	// Checker builds a receipt payment checker per request (spec 8.1).
 	Checker(ctx context.Context) (awp.PaymentChecker, *error)
+	// CheckRefund confirms that txRef refunded the contract's escrow (spec 6.3).
+	CheckRefund(ctx context.Context, contractPayment awp.Obj, contractHash, txRef string) error
+	// EscrowStatus reads the escrow's state for the contract.
+	EscrowStatus(ctx context.Context, contractPayment awp.Obj, contractHash string) (uint8, error)
 }
+
+// Escrow states of AgentMeshWorkEscrow.
+const (
+	EscrowNone uint8 = iota
+	EscrowFunded
+	EscrowReleased
+	EscrowRefunded
+)
 
 // Asset is a settlement asset listed in the network descriptor.
 type Asset struct {
@@ -126,13 +143,45 @@ func awpErr(code, format string, a ...any) error {
 	return &awp.Error{Code: code, Message: fmt.Sprintf(format, a...)}
 }
 
-// Submit admits one signed object (POST /v2/objects).
+// event is the template for audit events recorded now.
+func (g *Gateway) event() awp.AuditEvent {
+	return awp.AuditEvent{NetworkID: g.cfg.NetworkID, RecordedAt: g.now().Format(awp.TimeFormat)}
+}
+
+// record appends events that describe no state change, such as refusals. A failure
+// to record is logged; the caller still answers with the refusal itself.
+func (g *Gateway) record(ctx context.Context, events ...awp.AuditEvent) {
+	if _, err := g.store.Apply(ctx, store.Change{Template: g.event(), Events: events, Dedupe: true}); err != nil {
+		log.Printf("awp audit: cannot record %s: %v", events[0].Event, err)
+	}
+}
+
+// Submit admits one signed object (POST /v2/objects). A refused object whose
+// signature verifies is recorded in the audit log, with the envelope as evidence.
 func (g *Gateway) Submit(ctx context.Context, raw []byte) (string, error) {
 	env, err := awp.ParseObject(raw)
 	if err != nil {
 		return "", err
 	}
-	return g.submit(ctx, env, false)
+	h, err := g.submit(ctx, env, false)
+	var e *awp.Error
+	if err != nil && errors.As(err, &e) && awp.VerifyEnvelope(env) == nil {
+		oh, herr := awp.ObjectHash(env)
+		evidence, merr := json.Marshal(env)
+		if herr == nil && merr == nil {
+			p, s := payloadOf(env), signerOf(env)
+			ev := awp.AuditEvent{Event: awp.EventObjectRefused, ObjectHash: oh, ObjectType: str(env, "object_type"),
+				PrincipalID: str(s, "principal_id"), DeploymentID: str(s, "deployment_id"),
+				Code: e.Code, Detail: e.Message, Evidence: evidence}
+			if ev.ObjectType == "contract" {
+				ev.ContractHash = oh
+			} else if c := str(p, "contract_hash"); strings.HasPrefix(c, "sha256:") && len(c) == 71 {
+				ev.ContractHash = c
+			}
+			g.record(ctx, ev)
+		}
+	}
+	return h, err
 }
 
 func str(o awp.Obj, k string) string { s, _ := o[k].(string); return s }
@@ -141,39 +190,77 @@ func payloadOf(env awp.Obj) awp.Obj { p, _ := env["payload"].(awp.Obj); return p
 func signerOf(env awp.Obj) awp.Obj  { s, _ := env["signer"].(awp.Obj); return s }
 
 func (g *Gateway) submit(ctx context.Context, env awp.Obj, internal bool) (string, error) {
-	if err := awp.VerifyEnvelope(env); err != nil {
+	h, rec, res, err := g.prepare(ctx, env, internal)
+	if err != nil {
 		return "", err
 	}
-	if err := awp.ValidateObject(env); err != nil {
+	if _, err := g.store.Apply(ctx, store.Change{Object: &rec, Reserve: res, Template: g.event()}); err != nil {
+		if errors.Is(err, store.ErrBudgetExceeded) {
+			return "", awpErr(awp.CodeUnauthorized, "%v", err)
+		}
 		return "", err
+	}
+	return h, nil
+}
+
+// checkClock rejects a time field more than MaxClockSkew from the gateway clock (spec 6.4).
+func (g *Gateway) checkClock(value, field string) error {
+	t, err := time.Parse(awp.TimeFormat, value)
+	if err != nil {
+		return awpErr(awp.CodeBadObject, "%s is not a timestamp", field)
+	}
+	if d := g.now().Sub(t); d > MaxClockSkew || d < -MaxClockSkew {
+		return awpErr(awp.CodeBadObject, "%s is %s away from the gateway clock (max %s)", field, d.Round(time.Second), MaxClockSkew)
+	}
+	return nil
+}
+
+// prepare verifies env, checks the signer's authority, and returns its record
+// and the budget reservation it needs, without storing anything.
+func (g *Gateway) prepare(ctx context.Context, env awp.Obj, internal bool) (string, store.AWPRecord, *store.Reservation, error) {
+	var rec store.AWPRecord
+	if err := awp.VerifyEnvelope(env); err != nil {
+		return "", rec, nil, err
+	}
+	if err := awp.ValidateObject(env); err != nil {
+		return "", rec, nil, err
 	}
 	typ := str(env, "object_type")
 	if !internal {
 		if typ == "receipt" || typ == "network" {
-			return "", awpErr(awp.CodeBadObject, "%s objects are issued by the gateway, not submitted", typ)
+			return "", rec, nil, awpErr(awp.CodeBadObject, "%s objects are issued by the gateway, not submitted", typ)
 		}
 		if str(env, "network_id") != g.cfg.NetworkID {
-			return "", awpErr(awp.CodeBadObject, "this gateway serves %s, not %s", g.cfg.NetworkID, str(env, "network_id"))
+			return "", rec, nil, awpErr(awp.CodeBadObject, "this gateway serves %s, not %s", g.cfg.NetworkID, str(env, "network_id"))
 		}
-		created, _ := time.Parse(awp.TimeFormat, str(env, "created_at"))
-		if d := g.now().Sub(created); d > MaxClockSkew || d < -MaxClockSkew {
-			return "", awpErr(awp.CodeBadObject, "created_at is %s away from the gateway clock (max %s)", d.Round(time.Second), MaxClockSkew)
+		// Deadlines are judged by the gateway's clock, not the signer's (spec 6.4).
+		checks := [][2]string{{str(env, "created_at"), "created_at"}}
+		switch typ {
+		case "delivery":
+			checks = append(checks, [2]string{str(payloadOf(env), "submitted_at"), "submitted_at"})
+		case "verification":
+			checks = append(checks, [2]string{str(payloadOf(env), "checked_at"), "checked_at"})
+		}
+		for _, c := range checks {
+			if err := g.checkClock(c[0], c[1]); err != nil {
+				return "", rec, nil, err
+			}
 		}
 	}
 	h, err := awp.ObjectHash(env)
 	if err != nil {
-		return "", err
+		return "", rec, nil, err
 	}
 	res, err := g.admit(ctx, env, h)
 	if err != nil {
-		return "", err
+		return "", rec, nil, err
 	}
 	text, err := json.Marshal(env)
 	if err != nil {
-		return "", err
+		return "", rec, nil, err
 	}
 	p, s := payloadOf(env), signerOf(env)
-	rec := store.AWPRecord{
+	rec = store.AWPRecord{
 		ObjectHash: h, ObjectType: typ, NetworkID: str(env, "network_id"), ObjectID: str(env, "object_id"),
 		SignerPrincipalID: str(s, "principal_id"), SignerDeploymentID: str(s, "deployment_id"),
 		EnvelopeText: string(text),
@@ -195,13 +282,7 @@ func (g *Gateway) submit(ctx context.Context, env awp.Obj, internal bool) (strin
 	case "network":
 		rec.SubjectPrincipalID = str(p, "operator_principal_id")
 	}
-	if _, err := g.store.Insert(ctx, rec, res); err != nil {
-		if errors.Is(err, store.ErrBudgetExceeded) {
-			return "", awpErr(awp.CodeUnauthorized, "%v", err)
-		}
-		return "", err
-	}
-	return h, nil
+	return h, rec, res, nil
 }
 
 // admit checks authority for objects that act for a party, and returns the
@@ -270,7 +351,8 @@ func (g *Gateway) admit(ctx context.Context, env awp.Obj, h string) (*store.Rese
 		if typ == "contract_signature" {
 			actionID = str(p, "contract_hash")
 		}
-		return &store.Reservation{MandateHash: str(s, "mandate_hash"), BudgetTotal: total, ActionID: actionID, Amount: amount}, nil
+		return &store.Reservation{MandateHash: str(s, "mandate_hash"), BudgetTotal: total, ActionID: actionID, Amount: amount,
+			PrincipalID: str(s, "principal_id"), DeploymentID: str(s, "deployment_id")}, nil
 	}
 	return nil, nil
 }
@@ -420,18 +502,37 @@ func bundleJSON(b *awp.Bundle) BundleJSON {
 	return BundleJSON{BundleVersion: awp.ProtocolVersion, Objects: b.Objects()}
 }
 
-// IssueReceipt checks every receipt rule, including payment on chain, then signs and stores the receipt.
-// Issuing again for the same contract returns the existing receipt.
+// IssueReceipt checks every receipt rule, including payment on chain, then signs and stores the receipt
+// and commits the contract's budget reservations, in one transaction. Issuing again for the same contract
+// returns the existing receipt. A refused request for a contract the gateway holds is recorded.
 func (g *Gateway) IssueReceipt(ctx context.Context, req ReceiptRequest) (string, BundleJSON, error) {
-	if existing, err := g.store.List(ctx, store.AWPFilter{ObjectType: "receipt", ContractHash: req.ContractHash, Limit: 1}); err != nil {
-		return "", BundleJSON{}, err
-	} else if len(existing) > 0 {
-		env, err := awp.ParseObject([]byte(existing[0]))
-		if err != nil {
-			return "", BundleJSON{}, err
+	rh, b, err := g.issueReceipt(ctx, req)
+	var e *awp.Error
+	if err != nil && errors.As(err, &e) {
+		if _, lerr := g.load(ctx, req.ContractHash, "contract"); lerr == nil {
+			g.record(ctx, awp.AuditEvent{Event: awp.EventReceiptRefused, ContractHash: req.ContractHash,
+				Code: e.Code, Detail: e.Message})
 		}
-		h, _ := awp.ObjectHash(env)
-		b, err := g.ReceiptBundle(ctx, h)
+	}
+	return rh, b, err
+}
+
+func (g *Gateway) existingReceipt(ctx context.Context, contractHash string) (string, BundleJSON, bool, error) {
+	existing, err := g.store.List(ctx, store.AWPFilter{ObjectType: "receipt", ContractHash: contractHash, Limit: 1})
+	if err != nil || len(existing) == 0 {
+		return "", BundleJSON{}, false, err
+	}
+	env, err := awp.ParseObject([]byte(existing[0]))
+	if err != nil {
+		return "", BundleJSON{}, false, err
+	}
+	h, _ := awp.ObjectHash(env)
+	b, err := g.ReceiptBundle(ctx, h)
+	return h, b, true, err
+}
+
+func (g *Gateway) issueReceipt(ctx context.Context, req ReceiptRequest) (string, BundleJSON, error) {
+	if h, b, ok, err := g.existingReceipt(ctx, req.ContractHash); ok || err != nil {
 		return h, b, err
 	}
 
@@ -479,13 +580,113 @@ func (g *Gateway) IssueReceipt(ctx context.Context, req ReceiptRequest) (string,
 	if _, err := g.verify(ctx, b, rh); err != nil {
 		return "", BundleJSON{}, err
 	}
-	if _, err := g.submit(ctx, receipt, true); err != nil {
+	_, rec, _, err := g.prepare(ctx, receipt, true)
+	if err != nil {
 		return "", BundleJSON{}, err
 	}
-	if err := g.store.CommitReservations(ctx, req.ContractHash); err != nil {
+	if _, err := g.store.Apply(ctx, store.Change{Object: &rec, Commit: req.ContractHash, Template: g.event()}); err != nil {
+		if errors.Is(err, store.ErrReceiptExists) { // a concurrent request won
+			h, b, _, err := g.existingReceipt(ctx, req.ContractHash)
+			return h, b, err
+		}
 		return "", BundleJSON{}, err
 	}
 	return rh, bundleJSON(b), nil
+}
+
+// ReleaseRequest asks the gateway to release a contract's budget reservations (POST /v2/budget/releases).
+type ReleaseRequest struct {
+	ContractHash string `json:"contract_hash"`
+	TxRef        string `json:"tx_ref,omitempty"`
+}
+
+// ReleaseResult lists the reservations a release moved to RELEASED.
+type ReleaseResult struct {
+	ContractHash string             `json:"contract_hash"`
+	Reason       string             `json:"reason"`
+	Released     []store.LedgerMove `json:"released"`
+}
+
+// ReleaseBudget releases the contract's RESERVED reservations once the contract can no longer
+// be paid out (spec 6.3): refunded on chain (TxRef given), or lapsed.
+func (g *Gateway) ReleaseBudget(ctx context.Context, req ReleaseRequest) (ReleaseResult, error) {
+	res := ReleaseResult{ContractHash: req.ContractHash, Released: []store.LedgerMove{}}
+	c, err := g.load(ctx, req.ContractHash, "contract")
+	if err != nil {
+		return res, err
+	}
+	if receipts, err := g.store.List(ctx, store.AWPFilter{ObjectType: "receipt", ContractHash: req.ContractHash, Limit: 1}); err != nil {
+		return res, err
+	} else if len(receipts) > 0 {
+		return res, awpErr(awp.CodeReleaseRefused, "the contract has a receipt: its budget is spent")
+	}
+	cp := payloadOf(c)
+	pay, _ := cp["payment"].(awp.Obj)
+	detail := ""
+	if req.TxRef != "" {
+		if g.pay == nil {
+			return res, awpErr(awp.CodePaymentMismatch, "this gateway has no chain access")
+		}
+		if err := g.pay.CheckRefund(ctx, pay, req.ContractHash, req.TxRef); err != nil {
+			return res, awpErr(awp.CodePaymentMismatch, "refund not confirmed: %v", err)
+		}
+		res.Reason, detail = "refunded", "refunded by "+strings.ToLower(req.TxRef)
+	} else {
+		deadlines, _ := cp["deadlines"].(awp.Obj)
+		review, _ := time.Parse(awp.TimeFormat, str(deadlines, "review_due_at"))
+		if until := review.Add(MaxClockSkew); !g.now().After(until) {
+			return res, awpErr(awp.CodeReleaseRefused, "the review window is open until %s", until.Format(awp.TimeFormat))
+		}
+		verifications, err := g.store.List(ctx, store.AWPFilter{ObjectType: "verification", ContractHash: req.ContractHash})
+		if err != nil {
+			return res, err
+		}
+		for _, t := range verifications {
+			if env, err := awp.ParseObject([]byte(t)); err == nil && str(payloadOf(env), "verdict") == "accepted" {
+				return res, awpErr(awp.CodeReleaseRefused, "the delivery was accepted: the buyer owes payment, so its budget stays reserved")
+			}
+		}
+		if g.pay == nil {
+			return res, awpErr(awp.CodeReleaseRefused, "this gateway has no chain access to check the escrow")
+		}
+		status, err := g.pay.EscrowStatus(ctx, pay, req.ContractHash)
+		if err != nil {
+			return res, awpErr(awp.CodeReleaseRefused, "cannot read the escrow: %v", err)
+		}
+		switch status {
+		case EscrowFunded:
+			return res, awpErr(awp.CodeReleaseRefused, "the escrow still holds the funds: refund it on chain, then release with the refund's tx_ref")
+		case EscrowReleased:
+			return res, awpErr(awp.CodeReleaseRefused, "the escrow was released: ask for a receipt instead")
+		case EscrowRefunded:
+			return res, awpErr(awp.CodeReleaseRefused, "the escrow was refunded: release with the refund's tx_ref")
+		}
+		res.Reason, detail = "lapsed", "lapsed: no accepted delivery by review_due_at and the escrow was never funded"
+	}
+	tmpl := g.event()
+	tmpl.Detail = detail
+	a, err := g.store.Apply(ctx, store.Change{Release: req.ContractHash, Template: tmpl})
+	if err != nil {
+		return res, err
+	}
+	if a.Released != nil {
+		res.Released = a.Released
+	}
+	return res, nil
+}
+
+// AuditHead signs the current head of the audit log with the gateway key (spec 9.2).
+func (g *Gateway) AuditHead(ctx context.Context) (awp.AuditHead, error) {
+	seq, h, err := g.store.AuditHead(ctx)
+	if err != nil {
+		return awp.AuditHead{}, err
+	}
+	return g.gw.SignAuditHead(g.cfg.NetworkID, seq, h, g.now())
+}
+
+// AuditEvents lists audit events, oldest first.
+func (g *Gateway) AuditEvents(ctx context.Context, f store.EventFilter) ([]awp.AuditEvent, error) {
+	return g.store.Events(ctx, f)
 }
 
 // newestBindings lists, for every deployment that signed an object in b, the

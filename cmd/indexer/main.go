@@ -31,7 +31,7 @@ func main() {
 	}
 	defer pool.Close()
 
-	for _, migFile := range []string{"001_init.sql", "002_tasks.sql", "003_onchain_sync.sql", "004_awp.sql"} {
+	for _, migFile := range []string{"001_init.sql", "002_tasks.sql", "003_onchain_sync.sql", "004_awp.sql", "005_awp_audit.sql"} {
 		migrationSQL, err := migrations.FS.ReadFile(migFile)
 		if err != nil {
 			log.Fatalf("read migration file %s: %v", migFile, err)

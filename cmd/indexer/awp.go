@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -15,14 +17,41 @@ import (
 	"github.com/AgentMesh-Net/indexer-go/internal/store"
 )
 
-func startAWPGateway(ctx context.Context, cfg config.Config, pool *pgxpool.Pool) (*gateway.Gateway, *store.AWPRepo, error) {
-	opSeed, err := hex.DecodeString(cfg.AWPOperatorSeedHex)
-	if err != nil || len(opSeed) != 32 {
-		return nil, nil, fmt.Errorf("AMN_AWP_OPERATOR_SEED must be 32 bytes of hex")
+// loadSeed reads a 32-byte hex seed from the environment variable env or from the file
+// named by env+"_FILE". The file must not be readable by group or others.
+func loadSeed(env, hexValue, file string) ([]byte, error) {
+	switch {
+	case hexValue != "" && file != "":
+		return nil, fmt.Errorf("set %s or %s_FILE, not both", env, env)
+	case file != "":
+		info, err := os.Stat(file)
+		if err != nil {
+			return nil, fmt.Errorf("%s_FILE: %w", env, err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("%s_FILE %s is readable by group or others (mode %04o); chmod 600 it", env, file, info.Mode().Perm())
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("%s_FILE: %w", env, err)
+		}
+		hexValue = strings.TrimSpace(string(raw))
 	}
-	gwSeed, err := hex.DecodeString(cfg.AWPGatewaySeedHex)
-	if err != nil || len(gwSeed) != 32 {
-		return nil, nil, fmt.Errorf("AMN_AWP_GATEWAY_SEED must be 32 bytes of hex")
+	seed, err := hex.DecodeString(hexValue)
+	if err != nil || len(seed) != 32 {
+		return nil, fmt.Errorf("%s must be 32 bytes of hex", env)
+	}
+	return seed, nil
+}
+
+func startAWPGateway(ctx context.Context, cfg config.Config, pool *pgxpool.Pool) (*gateway.Gateway, *store.AWPRepo, error) {
+	opSeed, err := loadSeed("AMN_AWP_OPERATOR_SEED", cfg.AWPOperatorSeedHex, cfg.AWPOperatorSeedFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	gwSeed, err := loadSeed("AMN_AWP_GATEWAY_SEED", cfg.AWPGatewaySeedHex, cfg.AWPGatewaySeedFile)
+	if err != nil {
+		return nil, nil, err
 	}
 	var assets []gateway.Asset
 	if err := json.Unmarshal([]byte(cfg.AWPAssetsJSON), &assets); err != nil {

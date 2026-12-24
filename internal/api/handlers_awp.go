@@ -34,12 +34,16 @@ func MountAWP(r chi.Router, gw *gateway.Gateway, repo *store.AWPRepo, maxBody in
 		r.Post("/receipts", a.postReceipt)
 		r.Post("/receipts/verify", a.verifyReceipt)
 		r.Get("/receipts/{hash}/bundle", a.getBundle)
+		r.Post("/budget/releases", a.postRelease)
+		r.Get("/audit/events", a.listAuditEvents)
+		r.Get("/audit/head", a.getAuditHead)
 	})
 }
 
 var awpStatus = map[string]int{
 	awp.CodeBadObject: http.StatusBadRequest, awp.CodeBadSignature: http.StatusBadRequest,
 	awp.CodeUnauthorized: http.StatusForbidden, awp.CodeMissingObject: http.StatusNotFound,
+	awp.CodeReleaseRefused: http.StatusConflict,
 }
 
 func writeAWPError(w http.ResponseWriter, err error) {
@@ -170,4 +174,48 @@ func (a *awpRoutes) verifyReceipt(w http.ResponseWriter, r *http.Request) {
 	default:
 		util.WriteJSON(w, http.StatusOK, map[string]any{"valid": true, "receipt": summary})
 	}
+}
+
+func (a *awpRoutes) postRelease(w http.ResponseWriter, r *http.Request) {
+	raw, ok := a.body(w, r)
+	if !ok {
+		return
+	}
+	var req gateway.ReleaseRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeAWPError(w, &awp.Error{Code: awp.CodeBadObject, Message: err.Error()})
+		return
+	}
+	res, err := a.gw.ReleaseBudget(r.Context(), req)
+	if err != nil {
+		writeAWPError(w, err)
+		return
+	}
+	util.WriteJSON(w, http.StatusOK, res)
+}
+
+func (a *awpRoutes) listAuditEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	events, err := a.gw.AuditEvents(r.Context(), store.EventFilter{
+		After: after, Limit: limit, Event: q.Get("event"), ContractHash: q.Get("contract_hash"), PrincipalID: q.Get("principal_id"),
+	})
+	if err != nil {
+		writeAWPError(w, err)
+		return
+	}
+	if events == nil {
+		events = []awp.AuditEvent{}
+	}
+	util.WriteJSON(w, http.StatusOK, map[string]any{"items": events})
+}
+
+func (a *awpRoutes) getAuditHead(w http.ResponseWriter, r *http.Request) {
+	head, err := a.gw.AuditHead(r.Context())
+	if err != nil {
+		writeAWPError(w, err)
+		return
+	}
+	util.WriteJSON(w, http.StatusOK, head)
 }

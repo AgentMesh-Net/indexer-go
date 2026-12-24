@@ -82,3 +82,6 @@ func Canonical(v any) (out []byte, err error) {
 	defer catch(&err)
 	return canonical(v), nil
 }
+
+// CodeReleaseRefused is the gateway error for a budget release whose conditions do not hold (spec 6.3, 9.1).
+const CodeReleaseRefused = "release_refused"

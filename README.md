@@ -99,19 +99,20 @@ The indexer verifies signatures and enforces accept validation rules only.
 
 ## AWP 2.0-draft gateway (/v2)
 
-Setting `AMN_AWP_NETWORK_ID` turns the indexer into a micro-network gateway for the Accountable Work Protocol (`spec/awp`, section 9.1). It stores signed objects in Postgres (`migrations/004_awp.sql`), reserves buyer-agent budgets, checks escrow releases on chain, and issues work receipts.
+Setting `AMN_AWP_NETWORK_ID` turns the indexer into a micro-network gateway for the Accountable Work Protocol (`spec/awp`, section 9.1). It stores signed objects in Postgres (`migrations/004_awp.sql`, `005_awp_audit.sql`), reserves buyer-agent budgets and releases them after an on-chain refund or a lapse (section 6.3), checks escrow releases on chain, issues work receipts, and records every admission, refusal, budget move and receipt in a hash-chained audit log with a signed head (section 9.2).
 
 | Variable | Meaning |
 |---|---|
 | `AMN_AWP_NETWORK_ID` | network id, e.g. `net:acme`; `/v2` is off when empty |
 | `AMN_AWP_OPERATOR_SEED` | 32-byte hex seed of the operator principal (signs the network descriptor) |
-| `AMN_AWP_GATEWAY_SEED` | 32-byte hex seed of the gateway key (signs receipts) |
+| `AMN_AWP_GATEWAY_SEED` | 32-byte hex seed of the gateway key (signs receipts and audit heads) |
+| `AMN_AWP_OPERATOR_SEED_FILE`, `AMN_AWP_GATEWAY_SEED_FILE` | read the seeds from files instead; refused unless the file is private to its owner (`chmod 600`) |
 | `AMN_AWP_MAX_FEE_BPS` | fee cap in the network descriptor (default 100) |
 | `AMN_AWP_ASSETS_JSON` | settlement assets, `[{"chain_id":"31337","asset":"0x…","symbol":"mUSD"}]` |
 | `AMN_AWP_RPC_URLS` | `{"<chain_id>":"<rpc url>"}` for the payment check (defaults to `INDEXER_RPC_URLS`) |
 | `AMN_AWP_MIN_CONFIRMATIONS` | confirmations a release needs (default 1) |
 
-Endpoints: `GET /v2/network`, `POST /v2/objects`, `GET /v2/objects`, `GET /v2/objects/{hash}`, `POST /v2/receipts`, `GET /v2/receipts/{hash}/bundle`, `POST /v2/receipts/verify`. The seeds are keys: keep them in a secret store, not in files you commit. `client-python/examples/awp_e2e/run.sh` runs the gateway end to end against a local chain.
+Endpoints: `GET /v2/network`, `POST /v2/objects`, `GET /v2/objects`, `GET /v2/objects/{hash}`, `POST /v2/receipts`, `GET /v2/receipts/{hash}/bundle`, `POST /v2/receipts/verify`, `POST /v2/budget/releases`, `GET /v2/audit/events`, `GET /v2/audit/head`. The audit endpoints have no access control of their own: put the gateway behind whatever restricts it to the micro-network's members. The seeds are keys: keep them in a secret store or a `0600` file, never in files you commit. `client-python/examples/awp_e2e/run.sh` runs the gateway end to end against a local chain.
 
 ## Development
 

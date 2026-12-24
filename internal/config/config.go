@@ -42,6 +42,8 @@ type Config struct {
 	AWPNetworkID        string
 	AWPOperatorSeedHex  string // 32-byte hex seed of the operator principal's root key
 	AWPGatewaySeedHex   string // 32-byte hex seed of the gateway key that signs receipts
+	AWPOperatorSeedFile string // file holding the operator seed instead of AWPOperatorSeedHex (mode 0600)
+	AWPGatewaySeedFile  string // file holding the gateway seed instead of AWPGatewaySeedHex (mode 0600)
 	AWPMaxFeeBps        int
 	AWPAssetsJSON       string // [{"chain_id":"31337","asset":"0x…","symbol":"mUSD"}]
 	AWPRPCURLs          map[int]string
@@ -77,6 +79,8 @@ func Load() Config {
 		AWPNetworkID:        os.Getenv("AMN_AWP_NETWORK_ID"),
 		AWPOperatorSeedHex:  os.Getenv("AMN_AWP_OPERATOR_SEED"),
 		AWPGatewaySeedHex:   os.Getenv("AMN_AWP_GATEWAY_SEED"),
+		AWPOperatorSeedFile: os.Getenv("AMN_AWP_OPERATOR_SEED_FILE"),
+		AWPGatewaySeedFile:  os.Getenv("AMN_AWP_GATEWAY_SEED_FILE"),
 		AWPMaxFeeBps:        envInt("AMN_AWP_MAX_FEE_BPS", 100),
 		AWPAssetsJSON:       envOr("AMN_AWP_ASSETS_JSON", "[]"),
 		AWPRPCURLs:          parseRPCURLs(envOr("AMN_AWP_RPC_URLS", envOr("INDEXER_RPC_URLS", "{}"))),

@@ -17,46 +17,125 @@ import (
 	"github.com/AgentMesh-Net/indexer-go/internal/store"
 )
 
-// memStore is an in-memory Store with the same budget semantics as store.AWPRepo.
+// memStore is an in-memory Store with the same budget and audit semantics as store.AWPRepo.
 type memStore struct {
 	mu       sync.Mutex
 	recs     map[string]store.AWPRecord
 	totals   map[string]*big.Int
 	reserved map[[2]string]*big.Int
 	state    map[[2]string]string
+	who      map[[2]string][2]string // principal, deployment of each reservation
+	events   []awp.AuditEvent
 }
 
 func newMem() *memStore {
 	return &memStore{recs: map[string]store.AWPRecord{}, totals: map[string]*big.Int{},
-		reserved: map[[2]string]*big.Int{}, state: map[[2]string]string{}}
+		reserved: map[[2]string]*big.Int{}, state: map[[2]string]string{}, who: map[[2]string][2]string{}}
 }
 
-func (m *memStore) Insert(_ context.Context, rec store.AWPRecord, res *store.Reservation) (bool, error) {
+func (m *memStore) Apply(_ context.Context, ch store.Change) (store.Applied, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if res != nil {
+	var a store.Applied
+	// Check everything that can fail before changing anything, so a failure changes nothing.
+	if res := ch.Reserve; res != nil && m.reserved[[2]string{res.MandateHash, res.ActionID}] == nil {
+		total := m.totals[res.MandateHash]
+		if total == nil {
+			total = res.BudgetTotal
+		}
+		used := new(big.Int)
+		for k, amt := range m.reserved {
+			if k[0] == res.MandateHash && m.state[k] != "RELEASED" {
+				used.Add(used, amt)
+			}
+		}
+		if new(big.Int).Add(used, res.Amount).Cmp(total) > 0 {
+			return a, store.ErrBudgetExceeded
+		}
+	}
+	if rec := ch.Object; rec != nil && rec.ObjectType == "receipt" {
+		for _, r := range m.recs {
+			if r.ObjectType == "receipt" && r.ContractHash == rec.ContractHash && r.ObjectHash != rec.ObjectHash {
+				return a, store.ErrReceiptExists
+			}
+		}
+	}
+
+	var evs []awp.AuditEvent
+	if res := ch.Reserve; res != nil {
 		if m.totals[res.MandateHash] == nil {
 			m.totals[res.MandateHash] = res.BudgetTotal
 		}
 		k := [2]string{res.MandateHash, res.ActionID}
 		if m.reserved[k] == nil {
-			used := new(big.Int)
-			for kk, a := range m.reserved {
-				if kk[0] == res.MandateHash && m.state[kk] != "RELEASED" {
-					used.Add(used, a)
-				}
-			}
-			if new(big.Int).Add(used, res.Amount).Cmp(m.totals[res.MandateHash]) > 0 {
-				return false, store.ErrBudgetExceeded
-			}
-			m.reserved[k], m.state[k] = res.Amount, "RESERVED"
+			m.reserved[k], m.state[k], m.who[k] = res.Amount, "RESERVED", [2]string{res.PrincipalID, res.DeploymentID}
+			a.Reserved = true
 		}
 	}
-	if _, ok := m.recs[rec.ObjectHash]; ok {
-		return false, nil
+	if rec := ch.Object; rec != nil {
+		if _, ok := m.recs[rec.ObjectHash]; !ok {
+			m.recs[rec.ObjectHash] = *rec
+			a.Created = true
+			evs = append(evs, store.ObjectEvent(ch.Template, *rec))
+		}
 	}
-	m.recs[rec.ObjectHash] = rec
-	return true, nil
+	if a.Reserved {
+		res := ch.Reserve
+		evs = append(evs, store.BudgetEvent(ch.Template, awp.EventBudgetReserved, res.ActionID, store.LedgerMove{
+			MandateHash: res.MandateHash, Amount: res.Amount.String(), PrincipalID: res.PrincipalID, DeploymentID: res.DeploymentID}))
+	}
+	move := func(actionID, to, event string) []store.LedgerMove {
+		var keys [][2]string
+		for k := range m.reserved {
+			if k[1] == actionID && m.state[k] == "RESERVED" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Slice(keys, func(i, j int) bool { return keys[i][0] < keys[j][0] })
+		var out []store.LedgerMove
+		for _, k := range keys {
+			m.state[k] = to
+			mv := store.LedgerMove{MandateHash: k[0], Amount: m.reserved[k].String(), PrincipalID: m.who[k][0], DeploymentID: m.who[k][1]}
+			out = append(out, mv)
+			evs = append(evs, store.BudgetEvent(ch.Template, event, actionID, mv))
+		}
+		return out
+	}
+	if ch.Commit != "" {
+		a.Committed = move(ch.Commit, "COMMITTED", awp.EventBudgetCommitted)
+	}
+	if ch.Release != "" {
+		a.Released = move(ch.Release, "RELEASED", awp.EventBudgetReleased)
+	}
+	for _, e := range ch.Events {
+		dup := false
+		for _, old := range m.events {
+			dup = dup || ch.Dedupe && old.Event == e.Event && old.ObjectHash == e.ObjectHash &&
+				old.ContractHash == e.ContractHash && old.Code == e.Code && old.Detail == e.Detail
+		}
+		if !dup {
+			evs = append(evs, e)
+		}
+	}
+	seq, prev := int64(0), awp.ZeroHash
+	if n := len(m.events); n > 0 {
+		seq, prev = m.events[n-1].Seq, m.events[n-1].EventHash
+	}
+	for _, e := range evs {
+		if e.NetworkID == "" {
+			e.NetworkID = ch.Template.NetworkID
+		}
+		if e.RecordedAt == "" {
+			e.RecordedAt = ch.Template.RecordedAt
+		}
+		if err := e.Seal(seq, prev); err != nil {
+			return a, err
+		}
+		seq, prev = e.Seq, e.EventHash
+		m.events = append(m.events, e)
+		a.Logged = append(a.Logged, e)
+	}
+	return a, nil
 }
 
 func (m *memStore) Get(_ context.Context, h string) (string, error) {
@@ -89,23 +168,48 @@ func (m *memStore) List(_ context.Context, f store.AWPFilter) ([]string, error) 
 	return out, nil
 }
 
-func (m *memStore) CommitReservations(_ context.Context, actionID string) error {
+func (m *memStore) Events(_ context.Context, f store.EventFilter) ([]awp.AuditEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for k := range m.reserved {
-		if k[1] == actionID && m.state[k] == "RESERVED" {
-			m.state[k] = "COMMITTED"
+	var out []awp.AuditEvent
+	for _, e := range m.events {
+		if e.Seq > f.After && (f.Event == "" || e.Event == f.Event) && (f.ContractHash == "" || e.ContractHash == f.ContractHash) &&
+			(f.PrincipalID == "" || e.PrincipalID == f.PrincipalID) {
+			out = append(out, e)
 		}
 	}
-	return nil
+	return out, nil
 }
 
-type stubPay struct{ ok bool }
+func (m *memStore) AuditHead(context.Context) (int64, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n := len(m.events); n > 0 {
+		return m.events[n-1].Seq, m.events[n-1].EventHash, nil
+	}
+	return 0, awp.ZeroHash, nil
+}
+
+// stubPay is a PaymentSource with fixed answers.
+type stubPay struct {
+	ok       bool  // receipt payments confirm
+	refundOK bool  // refunds confirm
+	status   uint8 // escrow status
+}
 
 func (s stubPay) Checker(context.Context) (awp.PaymentChecker, *error) {
 	err := errors.New("stub: not confirmed")
 	return func(awp.Obj, awp.Obj, string) bool { return s.ok }, &err
 }
+
+func (s stubPay) CheckRefund(context.Context, awp.Obj, string, string) error {
+	if s.refundOK {
+		return nil
+	}
+	return errors.New("stub: no refund")
+}
+
+func (s stubPay) EscrowStatus(context.Context, awp.Obj, string) (uint8, error) { return s.status, nil }
 
 type vectorObject struct {
 	Name     string          `json:"name"`
