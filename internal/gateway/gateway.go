@@ -194,7 +194,14 @@ func (g *Gateway) submit(ctx context.Context, env awp.Obj, internal bool) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, err := g.store.Apply(ctx, store.Change{Object: &rec, Reserve: res, Template: g.event()}); err != nil {
+	ch := store.Change{Object: &rec, Reserve: res, Template: g.event()}
+	if !internal {
+		// Judge the time fields again at the moment of storing. A verification that passed just
+		// before the review window closed must not be stored after the contract has lapsed (spec 6.3).
+		// This relies on one clock: gateways that share a database need synchronized clocks.
+		ch.Guard = func(context.Context, store.Reader) error { return g.checkTimes(env) }
+	}
+	if _, err := g.store.Apply(ctx, ch); err != nil {
 		if errors.Is(err, store.ErrBudgetExceeded) {
 			return "", awpErr(awp.CodeUnauthorized, "%v", err)
 		}
@@ -211,6 +218,20 @@ func (g *Gateway) checkClock(value, field string) error {
 	}
 	if d := g.now().Sub(t); d > MaxClockSkew || d < -MaxClockSkew {
 		return awpErr(awp.CodeBadObject, "%s is %s away from the gateway clock (max %s)", field, d.Round(time.Second), MaxClockSkew)
+	}
+	return nil
+}
+
+// checkTimes judges env's time fields by the gateway's clock, not the signer's (spec 6.4).
+func (g *Gateway) checkTimes(env awp.Obj) error {
+	if err := g.checkClock(str(env, "created_at"), "created_at"); err != nil {
+		return err
+	}
+	switch str(env, "object_type") {
+	case "delivery":
+		return g.checkClock(str(payloadOf(env), "submitted_at"), "submitted_at")
+	case "verification":
+		return g.checkClock(str(payloadOf(env), "checked_at"), "checked_at")
 	}
 	return nil
 }
@@ -233,18 +254,8 @@ func (g *Gateway) prepare(ctx context.Context, env awp.Obj, internal bool) (stri
 		if str(env, "network_id") != g.cfg.NetworkID {
 			return "", rec, nil, awpErr(awp.CodeBadObject, "this gateway serves %s, not %s", g.cfg.NetworkID, str(env, "network_id"))
 		}
-		// Deadlines are judged by the gateway's clock, not the signer's (spec 6.4).
-		checks := [][2]string{{str(env, "created_at"), "created_at"}}
-		switch typ {
-		case "delivery":
-			checks = append(checks, [2]string{str(payloadOf(env), "submitted_at"), "submitted_at"})
-		case "verification":
-			checks = append(checks, [2]string{str(payloadOf(env), "checked_at"), "checked_at"})
-		}
-		for _, c := range checks {
-			if err := g.checkClock(c[0], c[1]); err != nil {
-				return "", rec, nil, err
-			}
+		if err := g.checkTimes(env); err != nil {
+			return "", rec, nil, err
 		}
 	}
 	h, err := awp.ObjectHash(env)
@@ -607,6 +618,31 @@ type ReleaseResult struct {
 	Released     []store.LedgerMove `json:"released"`
 }
 
+// releasable refuses a release of a contract that has a receipt and, for a lapse, of one
+// whose delivery was accepted (spec 6.3).
+func releasable(ctx context.Context, r store.Reader, contractHash string, lapse bool) error {
+	receipts, err := r.List(ctx, store.AWPFilter{ObjectType: "receipt", ContractHash: contractHash, Limit: 1})
+	if err != nil {
+		return err
+	}
+	if len(receipts) > 0 {
+		return awpErr(awp.CodeReleaseRefused, "the contract has a receipt: its budget is spent")
+	}
+	if !lapse {
+		return nil
+	}
+	verifications, err := r.List(ctx, store.AWPFilter{ObjectType: "verification", ContractHash: contractHash})
+	if err != nil {
+		return err
+	}
+	for _, t := range verifications {
+		if env, err := awp.ParseObject([]byte(t)); err == nil && str(payloadOf(env), "verdict") == "accepted" {
+			return awpErr(awp.CodeReleaseRefused, "the delivery was accepted: the buyer owes payment, so its budget stays reserved")
+		}
+	}
+	return nil
+}
+
 // ReleaseBudget releases the contract's RESERVED reservations once the contract can no longer
 // be paid out (spec 6.3): refunded on chain (TxRef given), or lapsed.
 func (g *Gateway) ReleaseBudget(ctx context.Context, req ReleaseRequest) (ReleaseResult, error) {
@@ -615,15 +651,14 @@ func (g *Gateway) ReleaseBudget(ctx context.Context, req ReleaseRequest) (Releas
 	if err != nil {
 		return res, err
 	}
-	if receipts, err := g.store.List(ctx, store.AWPFilter{ObjectType: "receipt", ContractHash: req.ContractHash, Limit: 1}); err != nil {
+	lapse := req.TxRef == ""
+	if err := releasable(ctx, g.store, req.ContractHash, lapse); err != nil {
 		return res, err
-	} else if len(receipts) > 0 {
-		return res, awpErr(awp.CodeReleaseRefused, "the contract has a receipt: its budget is spent")
 	}
 	cp := payloadOf(c)
 	pay, _ := cp["payment"].(awp.Obj)
 	detail := ""
-	if req.TxRef != "" {
+	if !lapse {
 		if g.pay == nil {
 			return res, awpErr(awp.CodePaymentMismatch, "this gateway has no chain access")
 		}
@@ -636,15 +671,6 @@ func (g *Gateway) ReleaseBudget(ctx context.Context, req ReleaseRequest) (Releas
 		review, _ := time.Parse(awp.TimeFormat, str(deadlines, "review_due_at"))
 		if until := review.Add(MaxClockSkew); !g.now().After(until) {
 			return res, awpErr(awp.CodeReleaseRefused, "the review window is open until %s", until.Format(awp.TimeFormat))
-		}
-		verifications, err := g.store.List(ctx, store.AWPFilter{ObjectType: "verification", ContractHash: req.ContractHash})
-		if err != nil {
-			return res, err
-		}
-		for _, t := range verifications {
-			if env, err := awp.ParseObject([]byte(t)); err == nil && str(payloadOf(env), "verdict") == "accepted" {
-				return res, awpErr(awp.CodeReleaseRefused, "the delivery was accepted: the buyer owes payment, so its budget stays reserved")
-			}
 		}
 		if g.pay == nil {
 			return res, awpErr(awp.CodeReleaseRefused, "this gateway has no chain access to check the escrow")
@@ -665,7 +691,9 @@ func (g *Gateway) ReleaseBudget(ctx context.Context, req ReleaseRequest) (Releas
 	}
 	tmpl := g.event()
 	tmpl.Detail = detail
-	a, err := g.store.Apply(ctx, store.Change{Release: req.ContractHash, Template: tmpl})
+	a, err := g.store.Apply(ctx, store.Change{Release: req.ContractHash, Template: tmpl,
+		// A verification or a receipt may have been stored since the checks above.
+		Guard: func(ctx context.Context, r store.Reader) error { return releasable(ctx, r, req.ContractHash, lapse) }})
 	if err != nil {
 		return res, err
 	}

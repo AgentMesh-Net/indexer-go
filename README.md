@@ -124,8 +124,11 @@ docker compose up postgres -d
 export AMN_DB_DSN="postgres://postgres:postgres@localhost:5432/indexer?sslmode=disable"
 go run ./cmd/indexer
 
-# Run tests
+# Run tests (those that need Postgres are skipped)
 go test ./...
+
+# Run all tests with the race detector against a throwaway Postgres (needs docker)
+scripts/test-postgres.sh
 ```
 
 ## Spec

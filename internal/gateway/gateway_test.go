@@ -33,10 +33,15 @@ func newMem() *memStore {
 		reserved: map[[2]string]*big.Int{}, state: map[[2]string]string{}, who: map[[2]string][2]string{}}
 }
 
-func (m *memStore) Apply(_ context.Context, ch store.Change) (store.Applied, error) {
+func (m *memStore) Apply(ctx context.Context, ch store.Change) (store.Applied, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var a store.Applied
+	if ch.Guard != nil {
+		if err := ch.Guard(ctx, memReader{m}); err != nil {
+			return a, err
+		}
+	}
 	// Check everything that can fail before changing anything, so a failure changes nothing.
 	if res := ch.Reserve; res != nil && m.reserved[[2]string{res.MandateHash, res.ActionID}] == nil {
 		total := m.totals[res.MandateHash]
@@ -148,9 +153,17 @@ func (m *memStore) Get(_ context.Context, h string) (string, error) {
 	return r.EnvelopeText, nil
 }
 
-func (m *memStore) List(_ context.Context, f store.AWPFilter) ([]string, error) {
+func (m *memStore) List(ctx context.Context, f store.AWPFilter) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return memReader{m}.List(ctx, f)
+}
+
+// memReader reads a memStore whose lock is already held.
+type memReader struct{ m *memStore }
+
+func (r memReader) List(_ context.Context, f store.AWPFilter) ([]string, error) {
+	m := r.m
 	var recs []store.AWPRecord
 	for _, r := range m.recs {
 		if (f.ObjectType == "" || r.ObjectType == f.ObjectType) && (f.ContractHash == "" || r.ContractHash == f.ContractHash) &&
@@ -231,9 +244,22 @@ func loadValidChain(t *testing.T) []vectorObject {
 	return doc.Objects
 }
 
-type clock struct{ t time.Time }
+type clock struct {
+	mu sync.Mutex
+	t  time.Time // set directly only while nothing else uses the clock
+}
 
-func (c *clock) now() time.Time { return c.t }
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
 
 func at(s string) time.Time { t, _ := time.Parse(awp.TimeFormat, s); return t }
 

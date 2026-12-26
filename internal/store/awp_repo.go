@@ -53,9 +53,18 @@ type LedgerMove struct {
 	DeploymentID string `json:"-"`
 }
 
+// Reader reads stored objects.
+type Reader interface {
+	List(ctx context.Context, f AWPFilter) ([]string, error)
+}
+
 // Change is one gateway state change. Apply makes it atomically, together with
 // the audit events that describe it (spec/awp section 9.2).
 type Change struct {
+	// Guard, if set, runs once Apply holds the audit lock and before it writes; its error is
+	// returned as is and nothing changes. Every write goes through Apply, so what Guard reads
+	// from r still holds when the change commits. A condition checked only before Apply may not.
+	Guard   func(ctx context.Context, r Reader) error
 	Object  *AWPRecord   // stored if new: object_admitted, or receipt_issued for a receipt
 	Reserve *Reservation // made if new: budget_reserved
 	Commit  string       // action id whose RESERVED reservations become COMMITTED: budget_committed
@@ -122,6 +131,11 @@ func (r *AWPRepo) Apply(ctx context.Context, ch Change) (a Applied, err error) {
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, auditLockKey); err != nil {
 		return a, fmt.Errorf("audit lock: %w", err)
+	}
+	if ch.Guard != nil {
+		if err := ch.Guard(ctx, txReader{tx}); err != nil {
+			return a, err
+		}
 	}
 
 	if ch.Reserve != nil {
@@ -313,6 +327,7 @@ func appendEvents(ctx context.Context, tx pgx.Tx, tmpl awp.AuditEvent, events []
 }
 
 type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
@@ -388,11 +403,19 @@ func (r *AWPRepo) Get(ctx context.Context, hash string) (string, error) {
 
 // List returns envelope texts matching f, newest first.
 func (r *AWPRepo) List(ctx context.Context, f AWPFilter) ([]string, error) {
+	return list(ctx, r.pool, f)
+}
+
+type txReader struct{ tx pgx.Tx }
+
+func (r txReader) List(ctx context.Context, f AWPFilter) ([]string, error) { return list(ctx, r.tx, f) }
+
+func list(ctx context.Context, q querier, f AWPFilter) ([]string, error) {
 	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	rows, err := r.pool.Query(ctx, `SELECT envelope_text FROM awp_objects
+	rows, err := q.Query(ctx, `SELECT envelope_text FROM awp_objects
 WHERE ($1 = '' OR object_type = $1) AND ($2 = '' OR contract_hash = $2)
   AND ($3 = '' OR subject_principal_id = $3) AND ($4 = '' OR subject_deployment_id = $4)
   AND ($5 = '' OR network_id = $5)
