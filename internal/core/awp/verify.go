@@ -11,9 +11,9 @@ import (
 
 const maxChain = 8
 
-// PaymentChecker confirms that the receipt's payment really happened.
-// It receives the receipt payment and the contract payment.
-type PaymentChecker func(receiptPayment, contractPayment Obj) bool
+// PaymentChecker confirms that the receipt's payment really happened (spec 8.1).
+// It receives the receipt payment, the contract payment and the contract's object hash.
+type PaymentChecker func(receiptPayment, contractPayment Obj, contractHash string) bool
 
 // Bundle is a set of envelopes keyed by object hash, kept in first-seen order.
 type Bundle struct {
@@ -435,7 +435,7 @@ func (b *Bundle) VerifyReceipt(rh string, checker PaymentChecker) (out *Receipt,
 	if rp["chain_id"] != cp["chain_id"] || rp["asset"] != cp["asset"] || rp["amount_base_units"] != cp["amount_base_units"] {
 		fail(CodePaymentMismatch, "the receipt payment differs from the contract")
 	}
-	if checker == nil || !checker(rp, cp) {
+	if checker == nil || !checker(rp, cp, ch) {
 		fail(CodePaymentMismatch, "payment %v is not confirmed", rp["tx_ref"])
 	}
 

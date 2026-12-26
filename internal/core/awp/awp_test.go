@@ -58,7 +58,7 @@ func checker(confirmed []string) PaymentChecker {
 	for _, r := range confirmed {
 		ok[r] = true
 	}
-	return func(rp, _ Obj) bool { return ok[rp["tx_ref"].(string)] }
+	return func(rp, _ Obj, _ string) bool { return ok[rp["tx_ref"].(string)] }
 }
 
 func TestVectorConstants(t *testing.T) {
